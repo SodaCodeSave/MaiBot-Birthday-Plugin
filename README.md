@@ -40,9 +40,11 @@
 [birthday]
 month = 10      # 生日月份，1-12
 day = 8         # 生日日期，1-31（2月29日仅在闰年生效）
+timezone = "Asia/Shanghai" # IANA 时区；留空使用服务器本地时区
 prompt_template = "今天是{month}月{day}日，是你的生日。收到生日祝福时可以自然地开心回应，也可以适当提到今天是你自己的生日；没人提起时不必每条消息都强调。"
 ```
 
+- `timezone` 支持 IANA 时区（例如 `Asia/Shanghai`、`Asia/Tokyo`、`America/New_York`）。旧配置没有该项时仍跟随服务器本地时区。时区无效时不注入提示，日志中会有提醒。若 Windows 等系统缺少时区数据库，可在 MaiBot 的 Python 环境安装 `tzdata`（`pip install tzdata`）。
 - `prompt_template` 支持 `{month}`、`{day}` 两个占位符，会分别替换为配置的月份和日期。
 - 保存后插件会收到配置热重载回调，无需重启。
 
@@ -50,12 +52,12 @@ prompt_template = "今天是{month}月{day}日，是你的生日。收到生日�
 
 | 命令 | 说明 |
 | --- | --- |
-| `/birthday` | 查看配置的生日、启用状态与今天是否注入（不展示提示词模板全文） |
+| `/birthday` | 查看配置的生日、时区、启用状态与今天是否注入（不展示提示词模板全文） |
 
 ## 常见问题
 
 **Q：今天是配置的生日，为什么回复里没有体现？**
-依次检查：`[plugin] enabled` 是否为 `true`；`month`/`day` 是否合法（1-12 / 1-31）；`prompt_template` 是否为空。可在聊天里发 `/birthday` 直接查看判定结果。
+依次检查：`[plugin] enabled` 是否为 `true`；`month`/`day` 是否合法（1-12 / 1-31）；`prompt_template` 是否为空。检查 `timezone` 是否准确。可在聊天里发 `/birthday` 直接查看判定结果。
 
 **Q：配置了 2 月 29 日，平时为什么不生效？**
 2 月 29 日按精确日期匹配，仅在闰年的 2 月 29 日当天注入。
@@ -71,3 +73,12 @@ prompt_template = "今天是{month}月{day}日，是你的生日。收到生日�
 
 **Q：改了配置要重启吗？**
 不需要。保存 `config.toml` 或在 WebUI 保存后会触发热重载，插件日志会输出「生日配置已更新」。
+
+
+## 开发测试
+
+在已安装兼容 MaiBot SDK 的 Python 环境中运行：
+
+```bash
+python -m unittest discover -s tests -v
+```

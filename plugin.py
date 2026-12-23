@@ -5,7 +5,8 @@ Hook 把提示词追加到 replyer 的额外回复要求中，让模型在生成
 """
 
 from calendar import monthrange
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, Tuple
 
 from maibot_sdk import CONFIG_RELOAD_SCOPE_SELF, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase
@@ -38,6 +39,10 @@ class BirthdaySectionConfig(PluginConfigBase):
 
     month: int = Field(default=1, description="生日月份（1-12）")
     day: int = Field(default=1, description="生日日期（1-31，2月29日仅在闰年生效）")
+    timezone: str = Field(
+        default="",
+        description="生日判定时区（IANA 名称，如 Asia/Shanghai；留空跟随服务器时区）",
+    )
     prompt_template: str = Field(
         default=DEFAULT_PROMPT_TEMPLATE,
         description="生日当天注入的提示词模板，支持 {month} 和 {day} 占位符",
@@ -62,6 +67,7 @@ class BirthdayPlugin(MaiBotPlugin):
         if not self._is_valid_birthday():
             self._log_invalid_birthday()
         self._warn_impossible_date()
+        self._warn_invalid_timezone()
         self.ctx.logger.info(
             "生日插件已加载：生日=%d月%d日，启用=%s",
             self.config.birthday.month,
@@ -85,6 +91,7 @@ class BirthdayPlugin(MaiBotPlugin):
         if not self._is_valid_birthday():
             self._log_invalid_birthday()
         self._warn_impossible_date()
+        self._warn_invalid_timezone()
         self.ctx.logger.info(
             "生日配置已更新：生日=%d月%d日，启用=%s",
             self.config.birthday.month,
@@ -129,11 +136,32 @@ class BirthdayPlugin(MaiBotPlugin):
             self.config.birthday.day,
         )
 
-    def _is_birthday(self, today: date) -> bool:
+    def _timezone_label(self) -> str:
+        return self.config.birthday.timezone.strip() or "服务器本地时区"
+
+    def _today(self) -> date | None:
+        """按配置的时区取日期；无效时区不误用服务器日期。"""
+
+        timezone = self.config.birthday.timezone.strip()
+        if not timezone:
+            return date.today()
+        try:
+            return datetime.now(ZoneInfo(timezone)).date()
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+
+    def _warn_invalid_timezone(self) -> None:
+        if self._today() is None:
+            self.ctx.logger.warning(
+                "生日时区无效或缺少时区数据：%s，修正配置前不会注入生日提示",
+                self._timezone_label(),
+            )
+
+    def _is_birthday(self, today: date | None) -> bool:
         """判断给定日期是否为配置的生日当天。"""
 
         birthday = self.config.birthday
-        if not self.config.plugin.enabled or not self._is_valid_birthday():
+        if today is None or not self.config.plugin.enabled or not self._is_valid_birthday():
             return False
         return (today.month, today.day) == (birthday.month, birthday.day)
 
@@ -158,7 +186,7 @@ class BirthdayPlugin(MaiBotPlugin):
     async def inject_birthday_prompt(self, **kwargs: Any) -> Dict[str, Any]:
         """在 replyer 请求模型前把生日提示合并进已有的额外回复要求。"""
 
-        if not self._is_birthday(date.today()):
+        if not self._is_birthday(self._today()):
             return {"action": "continue", "modified_kwargs": kwargs}
 
         hint = self._render_prompt()
@@ -175,13 +203,17 @@ class BirthdayPlugin(MaiBotPlugin):
         """返回当前生日配置与今日是否注入，不外发模板内容。"""
 
         stream_id = str(kwargs.get("stream_id") or "")
-        today = date.today()
+        today = self._today()
         birthday = self.config.birthday
 
         if not self.config.plugin.enabled:
             status = "插件已停用，不会注入提示"
-        elif not self._is_valid_birthday():
+        elif not self._is_valid_birthday() or self._has_impossible_date():
             status = "生日配置无效，不会注入提示"
+        elif today is None:
+            status = "时区不可用，不会注入提示"
+        elif not self._render_prompt():
+            status = "提示词为空，不会注入提示"
         elif self._is_birthday(today):
             status = "今天会注入生日提示"
         else:
@@ -190,7 +222,8 @@ class BirthdayPlugin(MaiBotPlugin):
         lines = [
             f"配置的生日：{birthday.month}月{birthday.day}日",
             f"启用状态：{'已启用' if self.config.plugin.enabled else '已停用'}",
-            f"今天（{today.month}月{today.day}日）：{status}",
+            f"时区：{self._timezone_label()}",
+            f"今天（{today.month}月{today.day}日）：{status}" if today else f"今天（日期不可用）：{status}",
         ]
         await self.ctx.send.text("\n".join(lines), stream_id)
         return True, "已返回生日配置状态", 2
@@ -204,3 +237,4 @@ def create_plugin() -> BirthdayPlugin:
     """
 
     return BirthdayPlugin()
+
