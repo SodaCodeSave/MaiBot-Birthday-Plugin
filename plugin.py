@@ -5,8 +5,10 @@ Hook 把提示词追加到 replyer 的额外回复要求中，让模型在生成
 """
 
 from calendar import monthrange
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from time import monotonic
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, Tuple
@@ -22,6 +24,9 @@ except ImportError:
 DEFAULT_FESTIVAL_PROMPT = "可以自然地结合节日氛围回应，不必每条消息都提起。"
 MAX_ADVANCE_DAYS = 30
 FESTIVAL_LOOKAHEAD = 30
+IDENTITY_CACHE_TTL = 1800
+IDENTITY_CACHE_LIMIT = 1024
+DEFAULT_PERSON_PROMPT = "可以自然地给{name}送上生日祝福，不必每条消息都提起。"
 
 
 DEFAULT_PROMPT_TEMPLATE = (
@@ -114,6 +119,51 @@ class FestivalSectionConfig(PluginConfigBase):
     custom: list[FestivalRule] = Field(default_factory=list, description="自定义节日与纪念日")
 
 
+class PersonBirthdayRule(PluginConfigBase):
+    """他人的生日，而非麦麦自己的生日。"""
+
+    name: str = Field(default="", description="昵称")
+    enabled: bool = Field(default=True, description="独立启用")
+    calendar: str = Field(default="solar", description="历法：solar 公历 / lunar 农历")
+    month: int = Field(default=1, description="月份（1-12）")
+    day: int = Field(default=1, description="日期（公历1-31；农历1-30，0为月末）")
+    advance_days: int = Field(default=0, description="提前提醒天数（0-30）")
+    qq_id: str = Field(default="", description="QQ账号（可选；绑定后仅在回复此人时注入）")
+    allow_group: bool = Field(default=False, description="绑定QQ时也允许在群聊中祝福")
+    all_chats: bool = Field(default=False, description="未绑定QQ时，在所有聊天中感知此人生日")
+    prompt_template: str = Field(
+        default=DEFAULT_PERSON_PROMPT,
+        description="专属祝福提示词（支持 {name}、{date}、{days_until}、{month}、{day}）",
+    )
+
+    def as_calendar_rule(self) -> FestivalRule:
+        return FestivalRule(
+            name=self.name, enabled=self.enabled, calendar=self.calendar,
+            month=self.month, day=self.day, advance_days=self.advance_days,
+            prompt_template=self.prompt_template,
+        )
+
+
+class PeopleBirthdayConfig(PluginConfigBase):
+    """他人生日，可独立停用。"""
+
+    __ui_label__ = "他人生日"
+    __ui_icon__ = "users"
+    __ui_order__ = 3
+
+    enabled: bool = Field(default=True, description="启用他人生日")
+    people: list[PersonBirthdayRule] = Field(
+        default_factory=list, description="他人生日列表（QQ绑定或显式开启全局感知）",
+    )
+
+
+@dataclass(frozen=True)
+class ReplyIdentity:
+    qq_id: str
+    is_group: bool
+    captured_at: float
+
+
 @dataclass(frozen=True)
 class FestivalOccurrence:
     rule: FestivalRule
@@ -170,11 +220,10 @@ def _occurrences(rules: list[FestivalRule], start: date, end: date) -> list[Fest
     return sorted(matches, key=lambda occurrence: occurrence.day)
 
 
-def _render_festival(occurrence: FestivalOccurrence, today: date) -> str:
+def _render_occurrence_template(occurrence: FestivalOccurrence, today: date) -> str:
     rule = occurrence.rule
     days = (occurrence.day - today).days
     name = rule.name.strip()
-    when = f"今天是{name}。" if days == 0 else f"距离{name}还有{days}天（{occurrence.day.isoformat()}）。"
     prompt = rule.prompt_template.strip()
     if not prompt:
         return ""
@@ -191,7 +240,16 @@ def _render_festival(occurrence: FestivalOccurrence, today: date) -> str:
     }
     for key, value in replacements.items():
         prompt = prompt.replace("{" + key + "}", value)
-    return f"{when}{prompt}"
+    return prompt
+
+
+
+def _render_festival(occurrence: FestivalOccurrence, today: date) -> str:
+    days = (occurrence.day - today).days
+    name = occurrence.rule.name.strip()
+    when = f"今天是{name}。" if days == 0 else f"距离{name}还有{days}天（{occurrence.day.isoformat()}）。"
+    prompt = _render_occurrence_template(occurrence, today)
+    return f"{when}{prompt}" if prompt else ""
 
 
 class BirthdayPluginConfig(PluginConfigBase):
@@ -200,12 +258,19 @@ class BirthdayPluginConfig(PluginConfigBase):
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     birthday: BirthdaySectionConfig = Field(default_factory=BirthdaySectionConfig)
     festival: FestivalSectionConfig = Field(default_factory=FestivalSectionConfig)
+    people_birthdays: PeopleBirthdayConfig = Field(default_factory=PeopleBirthdayConfig)
 
 
 class BirthdayPlugin(MaiBotPlugin):
     """生日提示插件。"""
 
     config_model = BirthdayPluginConfig
+
+    def __init__(self):
+        super().__init__()
+        # 只记录已配置 QQ 的结构化消息身份，不存聊天内容或昵称。
+        self._reply_identities: OrderedDict[tuple[str, str], ReplyIdentity] = OrderedDict()
+        self._private_identities: OrderedDict[str, ReplyIdentity] = OrderedDict()
 
     async def on_load(self) -> None:
         """处理插件加载：校验配置并记录当前生日设置。"""
@@ -215,6 +280,7 @@ class BirthdayPlugin(MaiBotPlugin):
         self._warn_impossible_date()
         self._warn_invalid_timezone()
         self._warn_festival_config()
+        self._warn_people_config()
         self.ctx.logger.info(
             "生日插件已加载：生日=%d月%d日，启用=%s",
             self.config.birthday.month,
@@ -225,6 +291,8 @@ class BirthdayPlugin(MaiBotPlugin):
     async def on_unload(self) -> None:
         """处理插件卸载。"""
 
+        self._reply_identities.clear()
+        self._private_identities.clear()
         self.ctx.logger.info("生日插件已卸载")
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
@@ -235,11 +303,14 @@ class BirthdayPlugin(MaiBotPlugin):
 
         if scope != CONFIG_RELOAD_SCOPE_SELF:
             return
+        self._reply_identities.clear()
+        self._private_identities.clear()
         if not self._is_valid_birthday():
             self._log_invalid_birthday()
         self._warn_impossible_date()
         self._warn_invalid_timezone()
         self._warn_festival_config()
+        self._warn_people_config()
         self.ctx.logger.info(
             "生日配置已更新：生日=%d月%d日，启用=%s",
             self.config.birthday.month,
@@ -341,10 +412,148 @@ class BirthdayPlugin(MaiBotPlugin):
                 "未安装 lunar_python，农历节日暂不可用；生日与公历节日正常"
             )
 
+    def _people_rules(self) -> list[PersonBirthdayRule]:
+        return self.config.people_birthdays.people
+
+    @staticmethod
+    def _valid_qq(value: str) -> bool:
+        return bool(value) and value.isascii() and value.isdigit()
+
+    def _warn_people_config(self) -> None:
+        if not self.config.people_birthdays.enabled:
+            return
+        rules = [rule for rule in self._people_rules() if rule.enabled]
+        invalid = sum(
+            not _valid_rule(rule.as_calendar_rule()) or
+            (bool(rule.qq_id.strip()) and not self._valid_qq(rule.qq_id.strip()))
+            for rule in rules
+        )
+        unbound = sum(not rule.qq_id.strip() and not rule.all_chats for rule in rules)
+        if invalid:
+            self.ctx.logger.warning("有 %d 项他人生日配置无效，将跳过", invalid)
+        if unbound:
+            self.ctx.logger.info("有 %d 项他人生日尚未绑定 QQ 或开启全局感知", unbound)
+        if Lunar is None and any(rule.calendar == "lunar" for rule in rules):
+            self.ctx.logger.warning("未安装 lunar_python，农历他人生日暂不可用")
+
+    @HookHandler(
+        "chat.receive.after_process",
+        name="birthday_capture_reply_identity",
+        description="记录配置中 QQ 账号与当前消息的对应关系",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def capture_reply_identity(self, **kwargs: Any) -> Dict[str, Any]:
+        """从 Host 的结构化入站消息取得身份；不使用昵称或聊天正文猜测。"""
+        if not self.config.plugin.enabled or not self.config.people_birthdays.enabled:
+            return {"action": "continue"}
+        message = kwargs.get("message")
+        if not isinstance(message, dict):
+            return {"action": "continue"}
+        session = message.get("session_id")
+        message_id = message.get("message_id")
+        info = message.get("message_info")
+        if not isinstance(session, str) or not session:
+            return {"action": "continue"}
+        self._private_identities.pop(session, None)
+        if not isinstance(message_id, str) or not message_id:
+            return {"action": "continue"}
+        key = (session, message_id)
+        # 若 Host 重传同一键但身份改变或格式不全，旧映射作废。
+        self._reply_identities.pop(key, None)
+        if message.get("platform") != "qq" or not isinstance(info, dict) or "group_info" not in info:
+            return {"action": "continue"}
+        user = info.get("user_info")
+        group = info["group_info"]
+        if not isinstance(user, dict) or (group is not None and not (
+            isinstance(group, dict) and group.get("group_id")
+        )):
+            return {"action": "continue"}
+        qq_id = user.get("user_id")
+        if not isinstance(qq_id, str) or not self._valid_qq(qq_id):
+            return {"action": "continue"}
+        if not any(
+            rule.enabled and rule.qq_id.strip() == qq_id and
+            (group is None or rule.allow_group)
+            for rule in self._people_rules()
+        ):
+            return {"action": "continue"}
+        now = monotonic()
+        identity = ReplyIdentity(qq_id, group is not None, now)
+        self._reply_identities[key] = identity
+        if group is None:
+            self._private_identities[session] = identity
+        for cache in (self._reply_identities, self._private_identities):
+            while cache and (
+                len(cache) > IDENTITY_CACHE_LIMIT or
+                now - next(iter(cache.values())).captured_at > IDENTITY_CACHE_TTL
+            ):
+                cache.popitem(last=False)
+        return {"action": "continue"}
+
+    def _person_matches_reply(self, rule: PersonBirthdayRule, kwargs: Dict[str, Any]) -> bool:
+        """匹配准确的回复消息，既不把群成员当私聊对象，也不猜测最后发言者。"""
+        qq_id = rule.qq_id.strip()
+        if not qq_id:
+            return rule.all_chats
+        if not self._valid_qq(qq_id):
+            return False
+        session = kwargs.get("session_id")
+        message_id = kwargs.get("reply_message_id")
+        if not isinstance(session, str) or not session:
+            return False
+        if isinstance(message_id, str) and message_id:
+            # 有明确回复目标时，只允许精确的消息 ID，绝不回退到最后发言者。
+            cache = self._reply_identities
+            key = (session, message_id)
+        elif message_id is None or message_id == "":
+            # 私聊会话的身份固定，无引用回复也可以使用近期已验证的私聊身份。
+            cache = self._private_identities
+            key = session
+        else:
+            return False
+        identity = cache.get(key)
+        if identity is None:
+            return False
+        if monotonic() - identity.captured_at > IDENTITY_CACHE_TTL:
+            cache.pop(key, None)
+            return False
+        return identity.qq_id == qq_id and (not identity.is_group or rule.allow_group)
+
+    def _people_hints(self, today: date, kwargs: Dict[str, Any]) -> list[str]:
+        if not self.config.people_birthdays.enabled:
+            return []
+        hints = []
+        for person in self._people_rules():
+            if not person.enabled or not self._person_matches_reply(person, kwargs):
+                continue
+            occurrences = _occurrences(
+                [person.as_calendar_rule()], today, today + timedelta(days=MAX_ADVANCE_DAYS)
+            )
+            for occurrence in occurrences:
+                days = (occurrence.day - today).days
+                if days > person.advance_days or not person.prompt_template.strip():
+                    continue
+                name = person.name.strip()
+                custom_prompt = _render_occurrence_template(occurrence, today)
+                when = f"今天是{name}的生日。" if days == 0 else (
+                    f"距离{name}的生日还有{days}天（{occurrence.day.isoformat()}）。"
+                )
+                scope = (
+                    f"当前回复对象是{name}，这不是麦麦自己的生日。"
+                    if person.qq_id.strip()
+                    else "这不是麦麦自己的生日，也不要默认当前聊天对象就是此人。"
+                )
+                hint = when + scope + custom_prompt
+                if hint not in hints:
+                    hints.append(hint)
+        return hints
+
     @HookHandler(
         "maisaka.replyer.before_request",
         name="birthday_prompt_injector",
-        description="结合生日、节日与纪念日向回复提示词追加提醒",
+        description="结合自己与他人的生日、节日与纪念日追加提醒",
         mode=HookMode.BLOCKING,
         order=HookOrder.LATE,
         error_policy=ErrorPolicy.SKIP,
@@ -370,6 +579,9 @@ class BirthdayPlugin(MaiBotPlugin):
                     hint = _render_festival(occurrence, today)
                     if hint and hint not in hints:
                         hints.append(hint)
+        for person_hint in self._people_hints(today, kwargs):
+            if person_hint not in hints:
+                hints.append(person_hint)
         if not hints:
             return {"action": "continue", "modified_kwargs": kwargs}
 
@@ -446,4 +658,5 @@ def create_plugin() -> BirthdayPlugin:
     """
 
     return BirthdayPlugin()
+
 
