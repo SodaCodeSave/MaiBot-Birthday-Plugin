@@ -5,12 +5,24 @@ Hook 把提示词追加到 replyer 的额外回复要求中，让模型在生成
 """
 
 from calendar import monthrange
-from datetime import date, datetime
+from dataclasses import dataclass
+from functools import lru_cache
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, Tuple
 
 from maibot_sdk import CONFIG_RELOAD_SCOPE_SELF, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
+
+try:
+    from lunar_python import Lunar, LunarYear
+except ImportError:
+    Lunar = LunarYear = None
+
+DEFAULT_FESTIVAL_PROMPT = "可以自然地结合节日氛围回应，不必每条消息都提起。"
+MAX_ADVANCE_DAYS = 30
+FESTIVAL_LOOKAHEAD = 30
+
 
 DEFAULT_PROMPT_TEMPLATE = (
     "今天是{month}月{day}日，是你的生日。"
@@ -49,11 +61,145 @@ class BirthdaySectionConfig(PluginConfigBase):
     )
 
 
+class FestivalRule(PluginConfigBase):
+    """一个节日或纪念日。"""
+
+    name: str = Field(default="新节日", description="节日名称")
+    enabled: bool = Field(default=True, description="独立启用")
+    calendar: str = Field(default="solar", description="历法：solar 公历 / lunar 农历")
+    month: int = Field(default=1, description="月份（1-12）")
+    day: int = Field(default=1, description="日期（公历1-31；农历1-30，0为当月最后一天）")
+    year: int = Field(default=0, description="年份（0 每年重复；大于0仅这一年）")
+    advance_days: int = Field(default=0, description="提前进入节日氛围的天数（0-30）")
+    prompt_template: str = Field(
+        default=DEFAULT_FESTIVAL_PROMPT,
+        description="节日提示词（支持 {name}、{date}、{days_until}、{month}、{day}）",
+    )
+
+
+def _preset_rules() -> list[FestivalRule]:
+    return [
+        FestivalRule(name=name, calendar=calendar, month=month, day=day)
+        for name, calendar, month, day in [
+            ("元旦", "solar", 1, 1),
+            ("情人节", "solar", 2, 14),
+            ("劳动节", "solar", 5, 1),
+            ("儿童节", "solar", 6, 1),
+            ("国庆节", "solar", 10, 1),
+            ("平安夜", "solar", 12, 24),
+            ("圣诞节", "solar", 12, 25),
+            ("除夕", "lunar", 12, 0),
+            ("春节", "lunar", 1, 1),
+            ("元宵节", "lunar", 1, 15),
+            ("端午节", "lunar", 5, 5),
+            ("七夕节", "lunar", 7, 7),
+            ("中秋节", "lunar", 8, 15),
+            ("重阳节", "lunar", 9, 9),
+        ]
+    ]
+
+
+class FestivalSectionConfig(PluginConfigBase):
+    """节日与纪念日。"""
+
+    __ui_label__ = "节日与纪念日"
+    __ui_icon__ = "calendar"
+    __ui_order__ = 2
+
+    enabled: bool = Field(default=False, description="启用节日系统（不影响生日设置）")
+    presets: list[FestivalRule] = Field(
+        default_factory=_preset_rules,
+        description="内置节日（逐项开关、调整日期与提示词）",
+    )
+    custom: list[FestivalRule] = Field(default_factory=list, description="自定义节日与纪念日")
+
+
+@dataclass(frozen=True)
+class FestivalOccurrence:
+    rule: FestivalRule
+    day: date
+
+
+def _valid_rule(rule: FestivalRule) -> bool:
+    if not rule.name.strip() or rule.calendar not in ("solar", "lunar"):
+        return False
+    if not (1 <= rule.month <= 12 and 0 <= rule.advance_days <= MAX_ADVANCE_DAYS):
+        return False
+    if not (rule.year == 0 or 1900 <= rule.year <= 2099):
+        return False
+    if rule.calendar == "lunar":
+        return 0 <= rule.day <= 30
+    year = rule.year or 2000
+    return 1 <= rule.day <= monthrange(year, rule.month)[1]
+
+
+@lru_cache(maxsize=2048)
+def _lunar_to_solar(year: int, month: int, day: int) -> date | None:
+    if Lunar is None or LunarYear is None or not 1899 <= year <= 2100:
+        return None
+    lunar_month = LunarYear.fromYear(year).getMonth(month)
+    if lunar_month is None or day > lunar_month.getDayCount():
+        return None
+    solar = Lunar.fromYmd(year, month, day or lunar_month.getDayCount()).getSolar()
+    return date(solar.getYear(), solar.getMonth(), solar.getDay())
+
+
+def _occurrences(rules: list[FestivalRule], start: date, end: date) -> list[FestivalOccurrence]:
+    """在公历区间内查找节日；农历只匹配非闰月。"""
+    matches = []
+    seen = set()
+    for rule in rules:
+        if not rule.enabled or not _valid_rule(rule):
+            continue
+        first_year = start.year - (1 if rule.calendar == "lunar" else 0)
+        final_year = end.year
+        years = [rule.year] if rule.year else range(max(1, first_year), final_year + 1)
+        for year in years:
+            if rule.calendar == "solar":
+                try:
+                    day = date(year, rule.month, rule.day)
+                except ValueError:
+                    continue  # 2 月 29 日仅在闰年出现。
+            else:
+                day = _lunar_to_solar(year, rule.month, rule.day)
+            if day is not None and start <= day <= end:
+                key = (rule.name.strip(), day)
+                if key not in seen:
+                    seen.add(key)
+                    matches.append(FestivalOccurrence(rule=rule, day=day))
+    return sorted(matches, key=lambda occurrence: occurrence.day)
+
+
+def _render_festival(occurrence: FestivalOccurrence, today: date) -> str:
+    rule = occurrence.rule
+    days = (occurrence.day - today).days
+    name = rule.name.strip()
+    when = f"今天是{name}。" if days == 0 else f"距离{name}还有{days}天（{occurrence.day.isoformat()}）。"
+    prompt = rule.prompt_template.strip()
+    if not prompt:
+        return ""
+    resolved_day = rule.day
+    if rule.calendar == "lunar" and resolved_day == 0 and LunarYear is not None:
+        # 末日节日的农历年份可能比公历年份小一。
+        lunar_year = occurrence.day.year
+        if _lunar_to_solar(lunar_year, rule.month, 0) != occurrence.day:
+            lunar_year -= 1
+        resolved_day = LunarYear.fromYear(lunar_year).getMonth(rule.month).getDayCount()
+    replacements = {
+        "name": name, "date": occurrence.day.isoformat(),
+        "days_until": str(days), "month": str(rule.month), "day": str(resolved_day),
+    }
+    for key, value in replacements.items():
+        prompt = prompt.replace("{" + key + "}", value)
+    return f"{when}{prompt}"
+
+
 class BirthdayPluginConfig(PluginConfigBase):
     """生日插件完整配置。"""
 
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     birthday: BirthdaySectionConfig = Field(default_factory=BirthdaySectionConfig)
+    festival: FestivalSectionConfig = Field(default_factory=FestivalSectionConfig)
 
 
 class BirthdayPlugin(MaiBotPlugin):
@@ -68,6 +214,7 @@ class BirthdayPlugin(MaiBotPlugin):
             self._log_invalid_birthday()
         self._warn_impossible_date()
         self._warn_invalid_timezone()
+        self._warn_festival_config()
         self.ctx.logger.info(
             "生日插件已加载：生日=%d月%d日，启用=%s",
             self.config.birthday.month,
@@ -92,6 +239,7 @@ class BirthdayPlugin(MaiBotPlugin):
             self._log_invalid_birthday()
         self._warn_impossible_date()
         self._warn_invalid_timezone()
+        self._warn_festival_config()
         self.ctx.logger.info(
             "生日配置已更新：生日=%d月%d日，启用=%s",
             self.config.birthday.month,
@@ -175,10 +323,28 @@ class BirthdayPlugin(MaiBotPlugin):
             .replace("{day}", str(birthday.day))
         )
 
+    def _festival_rules(self) -> list[FestivalRule]:
+        festival = self.config.festival
+        # 自定义同名同日规则优先，避免与内置节日重复注入。
+        return festival.custom + festival.presets
+
+    def _warn_festival_config(self) -> None:
+        if not self.config.festival.enabled:
+            return
+        for rule in self._festival_rules():
+            if rule.enabled and not _valid_rule(rule):
+                self.ctx.logger.warning("节日配置无效，已跳过：%s", rule.name)
+        if Lunar is None and any(
+            rule.enabled and rule.calendar == "lunar" for rule in self._festival_rules()
+        ):
+            self.ctx.logger.warning(
+                "未安装 lunar_python，农历节日暂不可用；生日与公历节日正常"
+            )
+
     @HookHandler(
         "maisaka.replyer.before_request",
         name="birthday_prompt_injector",
-        description="生日当天向回复提示词追加「今天是你的生日」提醒",
+        description="结合生日、节日与纪念日向回复提示词追加提醒",
         mode=HookMode.BLOCKING,
         order=HookOrder.LATE,
         error_policy=ErrorPolicy.SKIP,
@@ -186,17 +352,60 @@ class BirthdayPlugin(MaiBotPlugin):
     async def inject_birthday_prompt(self, **kwargs: Any) -> Dict[str, Any]:
         """在 replyer 请求模型前把生日提示合并进已有的额外回复要求。"""
 
-        if not self._is_birthday(self._today()):
+        today = self._today()
+        if today is None or not self.config.plugin.enabled:
             return {"action": "continue", "modified_kwargs": kwargs}
 
-        hint = self._render_prompt()
-        if not hint:
+        hints = []
+        if self._is_birthday(today):
+            birthday_hint = self._render_prompt()
+            if birthday_hint:
+                hints.append(birthday_hint)
+        if self.config.festival.enabled:
+            occurrences = _occurrences(
+                self._festival_rules(), today, today + timedelta(days=MAX_ADVANCE_DAYS)
+            )
+            for occurrence in occurrences:
+                if (occurrence.day - today).days <= occurrence.rule.advance_days:
+                    hint = _render_festival(occurrence, today)
+                    if hint and hint not in hints:
+                        hints.append(hint)
+        if not hints:
             return {"action": "continue", "modified_kwargs": kwargs}
 
         existing_prompt = str(kwargs.get("extra_prompt") or "").strip()
-        kwargs["extra_prompt"] = f"{existing_prompt}\n\n{hint}".strip() if existing_prompt else hint
-        self.ctx.logger.debug("已注入生日提示：%s", hint)
+        kwargs["extra_prompt"] = "\n\n".join(([existing_prompt] if existing_prompt else []) + hints)
+        self.ctx.logger.debug("已注入生日或节日提示：%d 项", len(hints))
         return {"action": "continue", "modified_kwargs": kwargs}
+
+    @Command("festival", description="查看今日及未来30天节日", pattern=r"^/festival$")
+    async def handle_festival(self, **kwargs: Any) -> Tuple[bool, str, int]:
+        stream_id = str(kwargs.get("stream_id") or "")
+        today = self._today()
+        lines = [f"节日与纪念日 · {self._timezone_label()}"]
+        if not self.config.plugin.enabled or not self.config.festival.enabled:
+            lines.append("节日系统未启用")
+        elif today is None:
+            lines.append("时区不可用，请检查配置")
+        else:
+            rules = self._festival_rules()
+            active = _occurrences(rules, today, today + timedelta(days=FESTIVAL_LOOKAHEAD))
+            lines.append(f"今天：{today.isoformat()}")
+            current = [item.rule.name.strip() for item in active if item.day == today]
+            lines.append("今日节日：" + ("、".join(current) if current else "无"))
+            upcoming = [item for item in active if item.day > today]
+            lines.append("未来30天：")
+            for item in upcoming[:15]:
+                days = (item.day - today).days
+                lines.append(f"{item.day.isoformat()} · {item.rule.name.strip()}（还有{days}天）")
+            if not upcoming:
+                lines.append("暂无")
+            if len(upcoming) > 15:
+                lines.append(f"另有 {len(upcoming) - 15} 项")
+            if Lunar is None and any(rule.enabled and rule.calendar == "lunar" for rule in rules):
+                lines.append("农历节日暂不可用，请安装 lunar_python")
+        await self.ctx.send.text("\n".join(lines), stream_id)
+        return True, "已返回节日状态", 2
 
     @Command("birthday", description="查看生日配置与今日注入状态", pattern=r"^/birthday$")
     async def handle_birthday(self, **kwargs: Any) -> Tuple[bool, str, int]:

@@ -1,10 +1,10 @@
 # 生日快乐，麦麦
 
-在配置的生日当天，向麦麦生成回复的提示词中注入「今天是你的生日」提醒。
+在配置的生日当天，向麦麦生成回复的提示词中注入「今天是你的生日」提醒。还可独立启用节日系统，让麦麦感知公历、农历节日以及自定义纪念日。
 
 - 注入时机：`maisaka.replyer.before_request`（replyer 请求模型前）
 - 注入方式：追加到已有的额外回复要求之后，不覆盖其他插件写入的内容
-- 生效范围：仅生日当天、且插件启用、日期合法、模板非空时注入
+- 生日生效范围：仅生日当天、且插件启用、日期合法、模板非空时注入；节日可配置提前天数。
 
 ## 安装
 
@@ -15,10 +15,16 @@
        └── <本仓库根目录>/
            ├── _manifest.json
            ├── plugin.py
+           ├── requirements.txt
            └── README.md
    ```
    MaiBot 按 `_manifest.json` 识别插件，目录名任意、不影响加载；为便于对照文档，建议将目录命名为 `birthday_plugin`。
-2. 启动 MaiBot（`uv run bot.py`），插件会被自动发现并加载；首次加载会在插件目录下生成运行时配置 `config.toml`。
+2. 如需农历节日，在 MaiBot 的 Python 环境中安装依赖：
+   ```bash
+   pip install -r plugins/birthday_plugin/requirements.txt
+   ```
+   如果使用 uv 管理 MaiBot 环境，可用 `uv pip install -r plugins/birthday_plugin/requirements.txt`。农历依赖为 [lunar-python](https://github.com/6tail/lunar-python)，不联网计算日期；未安装时生日及公历节日仍正常。
+3. 启动 MaiBot（`uv run bot.py`），插件会被自动发现并加载；首次加载会在插件目录下生成运行时配置 `config.toml`。
 
 ## 启用
 
@@ -48,11 +54,44 @@ prompt_template = "今天是{month}月{day}日，是你的生日。收到生日�
 - `prompt_template` 支持 `{month}`、`{day}` 两个占位符，会分别替换为配置的月份和日期。
 - 保存后插件会收到配置热重载回调，无需重启。
 
+## 节日与纪念日
+
+在 WebUI 的插件配置中打开「节日与纪念日 → 启用节日系统」。旧配置默认关闭节日系统，生日及已有设置保持不变。全局插件开关仍优先。
+
+内置 14 个节日，可以逐项编辑名称、日期、开关、提前天数和提示词：
+
+- 公历：元旦、情人节、劳动节、儿童节、国庆节、平安夜、圣诞节。
+- 农历：除夕、春节、元宵节、端午节、七夕节、中秋节、重阳节。
+
+自定义节日既可在 WebUI 列表中添加，也可以编辑配置文件：
+
+```toml
+[festival]
+enabled = true
+
+[[festival.custom]]
+name = "相遇纪念日"
+enabled = true
+calendar = "solar" # solar 公历 / lunar 农历
+month = 6
+day = 18
+year = 0          # 0 = 每年；指定 1900–2099 的年份 = 一次性
+advance_days = 3  # 0–30，提前进入节日氛围
+prompt_template = "可以自然地聊聊我们的纪念日，不必每条消息都提。"
+```
+
+- 生日与节日共用 `[birthday].timezone`；生日和多个节日同时发生时会合并注入。
+- 农历节日仅匹配普通月份，不重复匹配闰月；农历日期为 0 表示当月最后一天（除夕为腊月最后一天），30 日在小月自动跳过。公历 2 月 29 日仅闰年生效。农历计算支持 1900–2099 年。
+- 节日提示词支持 `{name}`、`{date}`（实际公历日期）、`{days_until}`、`{month}`、`{day}`（配置历法日期）。空模板不注入。同名同日的启用项优先使用自定义规则。
+- 提前期间明确告知麦麦还剩几天，节日过后自动停止。不会主动发消息，只在正常回复时追加提示。
+- `/festival` 查看今日及未来 30 天的已启用节日，不展示私有提示词。
+
 ## 命令
 
 | 命令 | 说明 |
 | --- | --- |
 | `/birthday` | 查看配置的生日、时区、启用状态与今天是否注入（不展示提示词模板全文） |
+| `/festival` | 查看今日和未来 30 天的节日及纪念日 |
 
 ## 常见问题
 
@@ -69,7 +108,7 @@ prompt_template = "今天是{month}月{day}日，是你的生日。收到生日�
 不会。生日提示以追加方式合入已有的 `extra_prompt`，原有内容保留在前。
 
 **Q：怎么确认真的注入了？**
-把日志级别调到 debug，生日当天每次回复生成前会打印「已注入生日提示：…」；`/birthday` 只展示状态，不展示模板内容，模板全文请到 WebUI 插件配置页查看。
+把日志级别调到 debug，生日或节日当天生成回复前会打印注入的提示数量；`/birthday` 只展示状态，不展示模板内容，模板全文请到 WebUI 插件配置页查看。
 
 **Q：改了配置要重启吗？**
 不需要。保存 `config.toml` 或在 WebUI 保存后会触发热重载，插件日志会输出「生日配置已更新」。
@@ -77,7 +116,7 @@ prompt_template = "今天是{month}月{day}日，是你的生日。收到生日�
 
 ## 开发测试
 
-在已安装兼容 MaiBot SDK 的 Python 环境中运行：
+在已安装兼容 MaiBot SDK 的 Python 环境中安装 `requirements.txt` 后运行：
 
 ```bash
 python -m unittest discover -s tests -v
